@@ -3,15 +3,20 @@
 Usage: python -m app.network capture.pcap
 Live capture needs administrator/root rights (and Npcap on Windows).
 """
+import os
 import sys
 from functools import lru_cache
+from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 from scapy.all import ICMP, IP, TCP, UDP, rdpcap, sniff
 from sklearn.ensemble import RandomForestClassifier
 
 from .data import _read
+
+MODELS_DIR = Path(os.environ.get("MODELS_DIR", Path(__file__).resolve().parent.parent / "models"))
 
 # Only the features that can be derived from packet headers and sizes.
 NUMERIC = ["duration", "src_bytes", "dst_bytes", "land", "wrong_fragment", "urgent", "count",
@@ -22,11 +27,17 @@ SERVICES = {20: "ftp_data", 21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: 
 
 
 @lru_cache(maxsize=1)
-def model():
+def model(force: bool = False):
+    path = MODELS_DIR / "network_rf.joblib"
+    if not force and path.exists():
+        return joblib.load(path)
     frame = _read("KDDTrain+.txt")
     x = pd.get_dummies(frame[NUMERIC + CATEGORICAL], columns=CATEGORICAL, dtype=float)
     forest = RandomForestClassifier(100, n_jobs=-1, random_state=42)
-    return forest.fit(x, frame.label != "normal"), x.columns
+    fitted = (forest.fit(x, frame.label != "normal"), x.columns)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(fitted, path)
+    return fitted
 
 
 def connections(packets):
