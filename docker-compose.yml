@@ -4,6 +4,9 @@ services:
     container_name: adversarial-ids
     ports:
       - "8000:8000"
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
     environment:
       - MODELS_DIR=/app/models
     volumes:

@@ -35,7 +35,10 @@ class Engine:
 
     def _save_model(self, name: str, model) -> None:
         self.models_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(model, self._model_path(name))
+        path = self._model_path(name)
+        tmp = path.with_suffix(".joblib.tmp")
+        joblib.dump(model, tmp)
+        os.replace(tmp, path)
 
     def _write_metadata(self, extra: dict | None = None) -> None:
         self.models_dir.mkdir(parents=True, exist_ok=True)

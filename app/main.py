@@ -4,7 +4,7 @@ from typing import Literal
 
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,20 @@ def capture(req: CaptureRequest):
         raise HTTPException(403, "Packet capture needs administrator/root rights")
     except (OSError, ValueError) as error:
         raise HTTPException(400, f"Capture failed: {error}")
+
+
+@app.post("/capture/test")
+def capture_test():
+    return network.test_traffic()
+
+
+@app.post("/capture/pcap")
+async def capture_pcap(request: Request):
+    data = await request.body()
+    try:
+        return network.classify_pcap_bytes(data)
+    except Exception as error:
+        raise HTTPException(400, f"Failed to parse PCAP: {error}")
 
 
 # Mounted last so the API routes above take priority.
