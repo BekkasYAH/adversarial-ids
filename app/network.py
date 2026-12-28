@@ -3,15 +3,22 @@
 Usage: python -m app.network capture.pcap
 Live capture needs administrator/root rights (and Npcap on Windows).
 """
+import os
 import sys
+import tempfile
+import time
 from functools import lru_cache
+from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
-from scapy.all import ICMP, IP, TCP, UDP, rdpcap, sniff
+from scapy.all import ICMP, IP, TCP, UDP, get_if_list, rdpcap, sniff
 from sklearn.ensemble import RandomForestClassifier
 
 from .data import _read
+
+MODELS_DIR = Path(os.environ.get("MODELS_DIR", Path(__file__).resolve().parent.parent / "models"))
 
 # Only the features that can be derived from packet headers and sizes.
 NUMERIC = ["duration", "src_bytes", "dst_bytes", "land", "wrong_fragment", "urgent", "count",
@@ -22,11 +29,17 @@ SERVICES = {20: "ftp_data", 21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: 
 
 
 @lru_cache(maxsize=1)
-def model():
+def model(force: bool = False):
+    path = MODELS_DIR / "network_rf.joblib"
+    if not force and path.exists():
+        return joblib.load(path)
     frame = _read("KDDTrain+.txt")
     x = pd.get_dummies(frame[NUMERIC + CATEGORICAL], columns=CATEGORICAL, dtype=float)
     forest = RandomForestClassifier(100, n_jobs=-1, random_state=42)
-    return forest.fit(x, frame.label != "normal"), x.columns
+    fitted = (forest.fit(x, frame.label != "normal"), x.columns)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(fitted, path)
+    return fitted
 
 
 def connections(packets):
@@ -110,7 +123,61 @@ def classify(packets):
 
 
 def capture(seconds, interface=None):
-    return classify(sniff(timeout=seconds, iface=interface, count=5000))
+    target_iface = interface
+    if target_iface is None:
+        ifaces = [i for i in get_if_list() if i]
+        target_iface = ifaces if ifaces else None
+    return classify(sniff(timeout=seconds, iface=target_iface, count=5000))
+
+
+def classify_pcap_bytes(data: bytes):
+    """Parse uploaded .pcap/.pcapng bytes and classify extracted flows."""
+    if not data:
+        raise ValueError("Empty PCAP file")
+    with tempfile.NamedTemporaryFile(suffix=".pcap") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        packets = rdpcap(tmp.name)
+    return classify(packets)
+
+
+def test_traffic():
+    """Generate a realistic mix of normal and malicious Scapy packets for testing."""
+    t = time.time()
+    packets = []
+
+    def add(pkt, offset):
+        pkt.time = t + offset
+        packets.append(pkt)
+
+    # 1. Normal HTTP session (complete 3-way handshake + data + FIN)
+    add(IP(src="192.168.1.10", dst="93.184.216.34") / TCP(sport=51001, dport=80, flags="S"), 0.00)
+    add(IP(src="93.184.216.34", dst="192.168.1.10") / TCP(sport=80, dport=51001, flags="SA"), 0.02)
+    add(IP(src="192.168.1.10", dst="93.184.216.34") / TCP(sport=51001, dport=80, flags="A") / (b"GET / HTTP/1.1\r\n" * 4), 0.03)
+    add(IP(src="93.184.216.34", dst="192.168.1.10") / TCP(sport=80, dport=51001, flags="PA") / (b"HTTP/1.1 200 OK\r\n" * 40), 0.06)
+    add(IP(src="192.168.1.10", dst="93.184.216.34") / TCP(sport=51001, dport=80, flags="FA"), 0.10)
+    add(IP(src="93.184.216.34", dst="192.168.1.10") / TCP(sport=80, dport=51001, flags="FA"), 0.12)
+
+    # 2. Normal DNS lookup (UDP/53)
+    add(IP(src="192.168.1.10", dst="8.8.8.8") / UDP(sport=53100, dport=53) / (b"\x12\x34" + b"A" * 32), 0.20)
+    add(IP(src="8.8.8.8", dst="192.168.1.10") / UDP(sport=53, dport=53100) / (b"\x12\x34" + b"B" * 96), 0.23)
+
+    # 3. Normal SSH session
+    add(IP(src="192.168.1.15", dst="10.0.0.5") / TCP(sport=49200, dport=22, flags="S"), 0.30)
+    add(IP(src="10.0.0.5", dst="192.168.1.15") / TCP(sport=22, dport=49200, flags="SA"), 0.31)
+    add(IP(src="192.168.1.15", dst="10.0.0.5") / TCP(sport=49200, dport=22, flags="PA") / (b"SSH-2.0" * 12), 0.35)
+    add(IP(src="192.168.1.15", dst="10.0.0.5") / TCP(sport=49200, dport=22, flags="FA"), 0.90)
+    add(IP(src="10.0.0.5", dst="192.168.1.15") / TCP(sport=22, dport=49200, flags="FA"), 0.92)
+
+    # 4. Simulated SYN-scan / DoS burst (high count, S0 state -> high serror_rate)
+    for i in range(40):
+        add(IP(src="203.0.113.77", dst="10.0.0.5") / TCP(sport=40000 + i, dport=8000 + (i % 10), flags="S"), 1.00 + i * 0.01)
+
+    # 5. Simulated ICMP ping sweep
+    for i in range(15):
+        add(IP(src="203.0.113.77", dst="10.0.0.5") / ICMP() / (b"X" * 64), 1.50 + i * 0.01)
+
+    return classify(packets)
 
 
 if __name__ == "__main__":

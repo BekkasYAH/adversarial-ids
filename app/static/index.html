@@ -992,8 +992,11 @@
         </div>
         <div class="btn-row" style="margin-top:22px">
           <button type="button" class="btn btn-olive" id="btn-capture" data-api-action>Start capture · POST /capture</button>
+          <button type="button" class="btn" id="btn-capture-test" data-api-action style="background:var(--paper-lo)">Test traffic · POST /capture/test</button>
+          <button type="button" class="btn" id="btn-capture-pcap" data-api-action style="background:var(--paper-lo)">Analyze .pcap · POST /capture/pcap</button>
+          <input type="file" id="pcap-file-input" accept=".pcap,.pcapng" hidden>
           <button type="button" class="btn preview-only" id="btn-sim-empty" data-api-action style="background:var(--paper-lo)">Simulate empty capture (preview check)</button>
-          <span class="mono" style="font-size:11px;color:var(--ink-soft)">Tip: browse a few pages while capturing to generate flows.</span>
+          <span class="mono" style="font-size:11px;color:var(--ink-soft)">Tip: use <strong>Test traffic</strong> in Docker, or upload a <code>.pcap</code> captured on your host (e.g. Wireshark).</span>
         </div>
 
         <div class="progress-box" id="live-progress" hidden>
@@ -2059,7 +2062,54 @@
   $$('.sec-preset').forEach(b => b.addEventListener('click', () => syncSecUI(Number(b.dataset.sec))));
 
   $('btn-capture').addEventListener('click', () => runCapture(false));
+  $('btn-capture-test').addEventListener('click', runCaptureTest);
+  $('btn-capture-pcap').addEventListener('click', () => $('pcap-file-input').click());
+  $('pcap-file-input').addEventListener('change', runCapturePcap);
   $('btn-sim-empty').addEventListener('click', () => runCapture(true));
+
+  async function runCaptureTest() {
+    clearError('live-error');
+    const preview = state.mode === 'preview';
+    beginProgress('capture', 'Running synthetic Scapy packet test',
+      preview ? 'Preview mode — using simulated capture.' : 'POST /capture/test is generating normal + attack packets and classifying them.');
+    try {
+      const res = preview ? simulateCapture(5, false) : await apiCall('capture/test', { method: 'POST' });
+      state.lastCapture = res || {};
+      state.captureSource = preview ? 'preview' : 'live';
+      renderCapture(res || {}, state.captureSource);
+    } catch (err) {
+      showError('live-error', err, 'capture/test');
+    } finally {
+      endProgress('capture');
+    }
+  }
+
+  async function runCapturePcap(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    clearError('live-error');
+    beginProgress('capture', `Analyzing ${file.name}`, 'POST /capture/pcap is parsing packets and classifying flows.');
+    try {
+      const r = await fetch('/capture/pcap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: await file.arrayBuffer()
+      });
+      if (!r.ok) {
+        const msg = await r.text();
+        throw new ApiError(r.status, msg);
+      }
+      const res = await r.json();
+      state.lastCapture = res || {};
+      state.captureSource = 'live';
+      renderCapture(res || {}, 'live');
+    } catch (err) {
+      showError('live-error', err, 'capture/pcap');
+    } finally {
+      endProgress('capture');
+    }
+  }
 
   async function runCapture(forceEmptyPreview) {
     clearError('live-error');

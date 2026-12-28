@@ -1,0 +1,15 @@
+services:
+  ids-api:
+    build: .
+    container_name: adversarial-ids
+    ports:
+      - "8000:8000"
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      - MODELS_DIR=/app/models
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+    restart: unless-stopped

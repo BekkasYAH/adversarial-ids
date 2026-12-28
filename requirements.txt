@@ -3,5 +3,6 @@ uvicorn
 numpy
 pandas
 scikit-learn
+joblib
 httpx
 scapy

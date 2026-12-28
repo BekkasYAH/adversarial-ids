@@ -1,7 +1,13 @@
 """Training, evaluation, attack and defense logic."""
+import json
+import os
 import threading
+from datetime import datetime, timezone
+from pathlib import Path
 
+import joblib
 import numpy as np
+import sklearn
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
@@ -10,26 +16,64 @@ from sklearn.neural_network import MLPClassifier
 from .attacks import ATTACKS
 from .data import load
 
+MODELS_DIR = Path(os.environ.get("MODELS_DIR", Path(__file__).resolve().parent.parent / "models"))
+BASE_MODELS = ("mlp", "random_forest", "logistic")
+
 
 def _mlp():
     return MLPClassifier((64, 32), batch_size=512, max_iter=20, random_state=42)
 
 
 class Engine:
-    def __init__(self):
+    def __init__(self, models_dir: Path | None = None):
         self.models = {}
         self.lock = threading.Lock()
+        self.models_dir = Path(models_dir) if models_dir else MODELS_DIR
 
-    def train(self):
+    def _model_path(self, name: str) -> Path:
+        return self.models_dir / f"{name}.joblib"
+
+    def _save_model(self, name: str, model) -> None:
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        path = self._model_path(name)
+        tmp = path.with_suffix(".joblib.tmp")
+        joblib.dump(model, tmp)
+        os.replace(tmp, path)
+
+    def _write_metadata(self, extra: dict | None = None) -> None:
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "scikit_learn_version": sklearn.__version__,
+            "metrics": self.metrics(),
+        }
+        if extra:
+            meta.update(extra)
+        (self.models_dir / "metadata.json").write_text(json.dumps(meta, indent=2))
+
+    def train(self, force: bool = False):
+        """Load pretrained models from disk if available, otherwise train and save them."""
         with self.lock:
             (self.x, self.y, self.xt, self.yt,
              self.mask, self.features) = load()
+
+            all_base_exist = all(self._model_path(n).exists() for n in BASE_MODELS)
+            if not force and all_base_exist:
+                self.models = {n: joblib.load(self._model_path(n)) for n in BASE_MODELS}
+                defended_path = self._model_path("mlp_defended")
+                if defended_path.exists():
+                    self.models["mlp_defended"] = joblib.load(defended_path)
+                return self.metrics()
+
             models = {
                 "mlp": _mlp(),
                 "random_forest": RandomForestClassifier(100, n_jobs=-1, random_state=42),
-                "logistic": LogisticRegression(max_iter=1000),
+                "logistic": LogisticRegression(max_iter=1000, random_state=42),
             }
             self.models = {n: m.fit(self.x, self.y) for n, m in models.items()}
+            for name, model in self.models.items():
+                self._save_model(name, model)
+            self._write_metadata()
         return self.metrics()
 
     def metrics(self):
@@ -86,6 +130,8 @@ class Engine:
                         y = np.concatenate([y, ones.astype(int)])
                     model.partial_fit(x, y, classes=[0, 1])
             self.models["mlp_defended"] = model
+            self._save_model("mlp_defended", model)
+            self._write_metadata({"defend_eps": eps})
         return self.metrics()["mlp_defended"]
 
     def predict(self, index: int, model: str):
